@@ -17,31 +17,48 @@ approaches that do not work:
   just advanced. Every run restarts from the same point and re-posts everything
   since. This cannot work no matter how the secret is handled.
 - **The config committed to this repository.** It works, but puts a commit from
-  `github-actions[bot]` on `main` every hour, forever, and publishes your
+  `github-actions[bot]` on `main` every day, forever, and publishes your
   source/destination channel list.
 
-The usual fix is a **separate private repository** holding the workflow and the
+The usual fix is a **separate runner repository** holding the workflow and the
 config. Each run checks this repository out into a working directory, copies the
 config in, runs `tgcf past`, then copies the config back and commits the advanced
 offsets. Source changes here take effect on the next run with no sync step.
 
-Keep that repository **private**. Its `tgcf.config.json` lists your forwarding
-rules, including channel names and IDs, which are not things you want indexed.
-Credentials still belong in repository secrets rather than the config file:
-`write_config_to_file()` strips the `login` block, so the committed file holds no
-`API_ID`, `API_HASH`, or session string.
+This setup uses that runner repository **public** so Actions minutes are free
+and unlimited. The tradeoff is that `tgcf.config.json` and its history are public
+too: they list the forwarding rules, including channel names and IDs. The
+workflow strips `login.phone_no` and `login.USERNAME` before each commit, and
+`tgcf` does not use those fields for forwarding, but channel IDs/names remain by
+necessity. Older commits may still contain the previously committed login
+metadata. Credentials belong in repository secrets rather than the config file:
+`write_config_to_file()` excludes `API_ID`, `API_HASH`, and session keys, but it
+does not remove `phone_no`/`USERNAME`; the workflow's commit step does.
 
-### Note on the private-repo quota
+If that exposure is unacceptable, keep the state in a private companion repo and
+use a public workflow repo (for free minutes), or make the runner private and
+accept the private-repo quota.
 
-GitHub-hosted runners are free and unlimited on **public** repositories. A
-**private** repo draws on your plan's allowance — 2,000 minutes/month on GitHub
-Free. Runs are typically 1–2 minutes, so an hourly schedule costs roughly 1,150
-minutes/month (58%) and a twice-daily schedule roughly 100–200 (5–10%).
+### Runner visibility and quota
 
-The failure mode matters: with no payment method on file, exceeding the quota
-**blocks Actions entirely** rather than billing you, so forwarding stops silently.
-Run less often than the quota allows, or add a payment method with a hard
-budget. Overage is cheap at $0.006 per Linux minute.
+GitHub-hosted runners are free and unlimited on **public** repositories, which
+is why this runner repo is public. A **private** repo draws on your plan's
+allowance — 2,000 minutes/month on GitHub Free — and exceeding it with no
+payment method on file **blocks Actions entirely** rather than billing you, so
+forwarding stops silently. If you make the runner private, run it no more often
+than the quota allows or add a payment method with a hard budget. Overage is
+cheap at $0.006 per Linux minute.
+
+This workflow runs twice a day, so even a private repo would use only a small
+fraction of the allowance. The reason it is public here is to avoid the quota
+risk entirely.
+
+The workflow sets an 11-hour (`660 minute`) job timeout, but GitHub-hosted
+runners enforce a 360-minute execution limit, so hosted runs stop at 6h. The old
+50-minute cap was removed because it cancelled runs during a 3317-second (~55
+minute) Telegram flood wait before the retry and offset commit. A flood wait
+longer than 6 hours would still be stopped on hosted runners; a self-hosted
+runner may honor the full 11 hours.
 
 ### Configuration
 Add these **Secrets** to the runner repository (not to this one):
@@ -56,10 +73,33 @@ it hits a flood wait; without them it degrades to a single account. Note that
 channel access is per-account — a channel invisible to your primary session may
 still resolve through a secondary one.
 
+The committed config may still contain `login.user_type` (needed to choose user
+vs bot) and empty secret fields; the workflow supplies credentials from secrets
+and strips `login.phone_no`/`login.USERNAME` before committing.
+
+### GitHub schedule and manual runs
+
+The workflow is scheduled twice daily at `17 7,21 * * *` UTC — 07:17 and
+21:17 UTC / 12:47 and 02:47 IST — deliberately off the top of the hour. It
+also supports `workflow_dispatch`.
+
+Trigger it manually:
+
+```bash
+gh workflow run run.yml --repo jifofe6294/tgcf-runner
+gh run list --repo jifofe6294/tgcf-runner -L 5
+gh run view <id> --repo jifofe6294/tgcf-runner --log-failed
+```
+
+With two runs per day, worst-case delivery lag is about 12 hours. If a run
+fails, trigger the next one manually rather than waiting.
+
 ### Do not run cron at the same time
 The cron setup below and the Actions workflow both advance the same offsets in
 `tgcf.config.json`, independently. Running both will double-post messages or
-leave gaps. If you enable Actions, comment out the crontab.
+leave gaps. The local crontab is currently **disabled** (entries prefixed
+`DISABLED-GHA`); leave it disabled while the twice-daily GitHub run is active. If you
+enable local cron, disable the workflow instead, or vice versa.
 
 ### Note on Persistence
 An earlier setup kept the config in this repository as a `TGCF_CONFIG_JSON`
@@ -72,9 +112,11 @@ actually commit back to.
 You can also use the **MongoDB** integration by setting the `MONGO_CON_STR`
 environment variable, which stores the config in Mongo instead of a file.
 
-## Cron
+## Cron (optional local fallback; currently disabled)
 
-To run `tgcf` periodically on a Linux server (e.g., every 2 hours), you can configure a cron job.
+The twice-daily GitHub Actions run is the active scheduler. A local cron job is
+optional only if you run `tgcf` outside GitHub Actions. It is currently
+disabled to avoid double-posting with the workflow.
 
 ### Setup
 
@@ -83,17 +125,22 @@ Open your crontab configuration editor:
 crontab -e
 ```
 
-Add the following entries (adjust paths to match your actual setup) to schedule it on boot, trigger it on system wake (via DBus signal monitoring), and run every 2 hours:
+If you use local cron instead of Actions, add entries like the following
+(adjust paths to match your actual setup). The entries are shown disabled with
+the `DISABLED-GHA` marker, matching the current crontab; remove that marker only
+if you are intentionally replacing the GitHub schedule:
 ```cron
 # Run at boot, exit if another run is already active
-@reboot cd /mnt/0946E88701BE265B/portable/tgcf/who && flock -n tgcf.lock .venv/bin/tgcf past --resilient --loud >> cron.log 2>&1
+# DISABLED-GHA: @reboot cd /mnt/0946E88701BE265B/portable/tgcf/who && flock -n tgcf.lock .venv/bin/tgcf past --resilient --loud >> cron.log 2>&1
 
 # Start the background wake-from-sleep listener daemon on boot
-@reboot cd /mnt/0946E88701BE265B/portable/tgcf/who && ./tgcf_wake_listener.sh >> cron.log 2>&1 &
+# DISABLED-GHA: @reboot cd /mnt/0946E88701BE265B/portable/tgcf/who && ./tgcf_wake_listener.sh >> cron.log 2>&1 &
 
 # Run every 2 hours, exit if another run is already active
-0 */2 * * * cd /mnt/0946E88701BE265B/portable/tgcf/who && flock -n tgcf.lock .venv/bin/tgcf past --resilient --loud >> cron.log 2>&1
+# DISABLED-GHA: 0 */2 * * * cd /mnt/0946E88701BE265B/portable/tgcf/who && flock -n tgcf.lock .venv/bin/tgcf past --resilient --loud >> cron.log 2>&1
 ```
+
+The previous crontab is backed up at `~/crontab.tgcf.bak`.
 
 ### Logging
 - `cron.log`: Appends standard output, stderr, and cron/shell startup errors (like interpreter problems or path issues).
