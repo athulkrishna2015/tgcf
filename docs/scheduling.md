@@ -49,16 +49,17 @@ forwarding stops silently. If you make the runner private, run it no more often
 than the quota allows or add a payment method with a hard budget. Overage is
 cheap at $0.006 per Linux minute.
 
-This workflow runs twice a day, so even a private repo would use only a small
-fraction of the allowance. The reason it is public here is to avoid the quota
-risk entirely.
+This workflow runs four times a day, so even a private repo would use only a
+small fraction of the allowance. The reason it is public here is to avoid the
+quota risk entirely.
 
-The workflow sets an 11-hour (`660 minute`) job timeout, but GitHub-hosted
-runners enforce a 360-minute execution limit, so hosted runs stop at 6h. The old
-50-minute cap was removed because it cancelled runs during a 3317-second (~55
-minute) Telegram flood wait before the retry and offset commit. A flood wait
-longer than 6 hours would still be stopped on hosted runners; a self-hosted
-runner may honor the full 11 hours.
+The workflow sets a 6-hour (`360 minute`) job timeout, the GitHub-hosted
+maximum. The old 50-minute cap was removed because it cancelled runs during
+3317-second and 3383-second (~55 minute) Telegram flood waits before the
+retry and offset commit. A flood wait longer than 6 hours would still be
+stopped on hosted runners, but the commit step runs regardless (`if:
+always()`) and preserves offsets written so far, and the next run resumes
+from there. A self-hosted runner could raise the limit if needed.
 
 ### Configuration
 Add these **Secrets** to the runner repository (not to this one):
@@ -79,9 +80,9 @@ and strips `login.phone_no`/`login.USERNAME` before committing.
 
 ### GitHub schedule and manual runs
 
-The workflow is scheduled twice daily at `17 7,21 * * *` UTC — 07:17 and
-21:17 UTC / 12:47 and 02:47 IST — deliberately off the top of the hour. It
-also supports `workflow_dispatch`.
+The workflow is scheduled four times daily at `17 1,7,13,21 * * *` UTC —
+01:17, 07:17, 13:17 and 21:17 UTC / 06:47, 12:47, 18:47 and 02:47 IST —
+deliberately off the top of the hour. It also supports `workflow_dispatch`.
 
 Trigger it manually:
 
@@ -91,14 +92,14 @@ gh run list --repo jifofe6294/tgcf-runner -L 5
 gh run view <id> --repo jifofe6294/tgcf-runner --log-failed
 ```
 
-With two runs per day, worst-case delivery lag is about 12 hours. If a run
+With four runs per day, worst-case delivery lag is about 6 hours. If a run
 fails, trigger the next one manually rather than waiting.
 
 ### Do not run cron at the same time
 The cron setup below and the Actions workflow both advance the same offsets in
 `tgcf.config.json`, independently. Running both will double-post messages or
 leave gaps. The local crontab is currently **disabled** (entries prefixed
-`DISABLED-GHA`); leave it disabled while the twice-daily GitHub run is active. If you
+`DISABLED-GHA`); leave it disabled while the four-times-daily GitHub run is active. If you
 enable local cron, disable the workflow instead, or vice versa.
 
 ### Note on Persistence
@@ -114,7 +115,7 @@ environment variable, which stores the config in Mongo instead of a file.
 
 ## Cron (optional local fallback; currently disabled)
 
-The twice-daily GitHub Actions run is the active scheduler. A local cron job is
+The four-times-daily GitHub Actions run is the active scheduler. A local cron job is
 optional only if you run `tgcf` outside GitHub Actions. It is currently
 disabled to avoid double-posting with the workflow.
 
