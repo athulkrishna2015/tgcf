@@ -58,22 +58,26 @@ FLOOD_ERRORS = (
 TRANSIENT_BACKOFF = 10  # seconds to wait before retrying a saturated request
 MAX_TRANSIENT_RETRIES = 12  # ~2 minutes of backoff before giving up on one message
 
-# Telegram supports at most ~10M messages per channel. Once a channel's
-# message IDs pass that limit the oldest messages can drop out of
-# reachable history: forwarding from an old offset then silently skips
-# them (and a destination that far along risks losing its oldest posts
-# the same way). Warn once per channel/run when a source offset, a seen
-# source message, or a forwarded destination message crosses the limit.
-# Current offsets are far below it (max ~0.8M); this is a guardrail.
+# Telegram supports at most ~10M messages per channel. Once a
+# destination archive's message IDs pass that limit, its oldest
+# posts can drop out of reachable history and be lost. Only
+# destinations are checked: they are ours to rotate (start a new
+# archive channel) when approaching the limit, whereas source
+# channels are not under our control and warning on them would be
+# unactionable noise. Warn once per destination per run when a
+# forwarded destination message ID crosses the limit. Current
+# destination IDs are far below it; this is a guardrail.
 MESSAGE_ID_WARN_THRESHOLD = 10_000_000
 
 
-def _warn_if_over_message_limit(kind, channel_id, label, message_id) -> bool:
-    """Warn if a message ID exceeds Telegram's ~10M-per-channel limit.
+def _warn_if_over_message_limit(channel_id, label, message_id) -> bool:
+    """Warn if a forwarded destination message ID exceeds Telegram's
+    ~10M-per-channel limit.
 
-    Returns True when a warning was emitted. `kind` is "source" or
-    "destination"; `label` is the channel name if known (the workflow
-    redacts names from public logs, leaving the numeric id)."""
+    Only destinations are checked: they are ours to rotate (start a
+    new archive channel) when approaching the limit, whereas source
+    channels are not under our control and a warning there would be
+    unactionable noise. Returns True when a warning was emitted."""
     if not message_id or message_id <= MESSAGE_ID_WARN_THRESHOLD:
         return False
     if label and str(label) != str(channel_id):
@@ -81,10 +85,11 @@ def _warn_if_over_message_limit(kind, channel_id, label, message_id) -> bool:
     else:
         label_part = f"id={channel_id}"
     logging.warning(
-        f"{kind} channel {label_part} message ID {message_id} "
+        f"destination channel {label_part} message ID {message_id} "
         f"exceeds {MESSAGE_ID_WARN_THRESHOLD:,}: Telegram supports only "
-        "about 10M messages per channel, so the oldest messages may be "
-        "lost / no longer accessible and forwarding can skip them permanently."
+        "about 10M messages per channel, so the oldest messages in "
+        "this destination may be lost / no longer accessible. Rotate "
+        "to a new destination channel before more history is lost."
     )
     return True
 
@@ -483,9 +488,6 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                 abandoned = False
                 abandon_reason = None
                 stripped_id = str(src).replace("-100", "")
-                warned_source_over_limit = _warn_if_over_message_limit(
-                    "source", src, con_name or real_name, forward.offset or 0
-                )
                 task_id = progress.add_task(
                     "Connecting...",
                     channel=f"{real_name[:20]:<20}",
@@ -544,7 +546,7 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                         if fwded_msgs and i < len(fwded_msgs) and fwded_msgs[i]:
                                             st.stored[event_uid].update({d: fwded_msgs[i].id})
                                             if d not in warned_dest_over_limit and _warn_if_over_message_limit(
-                                                "destination", d, str(d), fwded_msgs[i].id
+                                                d, str(d), fwded_msgs[i].id
                                             ):
                                                 warned_dest_over_limit.add(d)
                                             
@@ -690,7 +692,7 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                     fwded_msg = await send_message(d, tm)
                                     st.stored[event_uid].update({d: fwded_msg.id})
                                     if d not in warned_dest_over_limit and _warn_if_over_message_limit(
-                                        "destination", d, str(d), fwded_msg.id
+                                        d, str(d), fwded_msg.id
                                     ):
                                         warned_dest_over_limit.add(d)
                                 tm.clear()
@@ -787,10 +789,6 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                             continue
 
                         seen_id = message.id
-                        if not warned_source_over_limit:
-                            warned_source_over_limit = _warn_if_over_message_limit(
-                                "source", src, con_name or real_name, seen_id
-                            )
 
                         if batch_safe:
                             tm = await apply_plugins(message)

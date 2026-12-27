@@ -61,11 +61,12 @@ stopped on hosted runners, but offsets are committed every 10 minutes
 during the run and again at exit (the commit step runs regardless, `if:
 always()`), and the next run resumes from there. A self-hosted runner could raise the limit if needed.
 
-Telegram supports only about 10M messages per channel. If a source offset (or
-a source message ID seen while forwarding, or a forwarded destination
-message ID) exceeds 10,000,000, `tgcf` logs a warning once per channel/run:
-the oldest messages may drop out of reachable history and be lost/skipped
-permanently. Current offsets are far below this (max ~0.8M).
+Telegram supports only about 10M messages per channel. If a forwarded
+destination message ID exceeds 10,000,000, `tgcf` logs a warning once per
+destination/run: the oldest messages in that destination may drop out of
+reachable history and be lost permanently, so rotate to a new destination
+channel. Only destinations are checked — sources are not under our control.
+Current destination IDs are far below this.
 
 ### Configuration
 Add these **Secrets** to the runner repository (not to this one):
