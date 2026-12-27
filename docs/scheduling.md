@@ -57,9 +57,9 @@ The workflow sets a 6-hour (`360 minute`) job timeout, the GitHub-hosted
 maximum. The old 50-minute cap was removed because it cancelled runs during
 3317-second and 3383-second (~55 minute) Telegram flood waits before the
 retry and offset commit. A flood wait longer than 6 hours would still be
-stopped on hosted runners, but the commit step runs regardless (`if:
-always()`) and preserves offsets written so far, and the next run resumes
-from there. A self-hosted runner could raise the limit if needed.
+stopped on hosted runners, but offsets are committed every 10 minutes
+during the run and again at exit (the commit step runs regardless, `if:
+always()`), and the next run resumes from there. A self-hosted runner could raise the limit if needed.
 
 ### Configuration
 Add these **Secrets** to the runner repository (not to this one):
