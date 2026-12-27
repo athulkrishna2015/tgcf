@@ -68,7 +68,45 @@ CONNECTION_ERRORS = (
     ConnectionError,  # builtin; covers socket/network failures via OSError
     TelethonTimeoutError,
     asyncio.TimeoutError,
+    # Telethon raises this (an EOFError subclass) when the server closes the
+    # connection mid-request: "0 bytes read on a total of 8 expected bytes".
+    EOFError,
+    asyncio.IncompleteReadError,
 )
+
+
+def _task_was_cancelled() -> bool:
+    """True if the current task is genuinely being cancelled.
+
+    Telethon cancels the futures behind in-flight RPCs when it disconnects
+    (e.g. its update loop dies and calls disconnect()). Awaiting such a
+    future raises asyncio.CancelledError in *this* task even though nobody
+    cancelled this task. A real cancellation (Ctrl-C, runner shutdown) must
+    still propagate; a spurious one is just a dropped connection and should
+    go through the reconnect-and-retry path. The tell is task.cancelling().
+
+    asyncio.CancelledError inherits BaseException, so no `except Exception`
+    anywhere catches it - without explicit handling it escapes every retry
+    handler in this module and kills the whole run.
+    """
+    task = asyncio.current_task()
+    cancelling = getattr(task, "cancelling", None)
+    return bool(cancelling and cancelling() > 0)
+
+
+def _stop_update_loop(client) -> None:
+    """Cancel Telethon's update loop on a past-mode client.
+
+    connect() spawns _update_loop unconditionally, even with
+    receive_updates=False. Past mode never needs updates, and that loop's
+    fatal-error path disconnects the client mid-request, cancelling
+    in-flight RPCs (see _task_was_cancelled). Cancelling the handle keeps
+    it off after both the initial start and manual reconnects. The loop
+    swallows CancelledError itself, so this exits cleanly.
+    """
+    handle = getattr(client, "_updates_handle", None)
+    if handle is not None and not handle.done():
+        handle.cancel()
 
 
 async def reconnect(client) -> bool:
@@ -86,7 +124,13 @@ async def reconnect(client) -> bool:
     for attempt in range(3):
         try:
             await asyncio.wait_for(client.connect(), timeout=30)
+            _stop_update_loop(client)
             return True
+        except asyncio.CancelledError as err:
+            if _task_was_cancelled():
+                raise
+            logging.warning(f"reconnect attempt {attempt + 1}/3 cancelled by disconnect: {err}")
+            return False
         except Exception as err:  # noqa: BLE001
             logging.warning(
                 f"reconnect attempt {attempt + 1}/3 failed: "
@@ -119,7 +163,9 @@ async def probe_access(client, src, dest, label, attempts=3):
             for d in dest:
                 await client.get_entity(d)
             return None
-        except CONNECTION_ERRORS as err:
+        except (CONNECTION_ERRORS + (asyncio.CancelledError,)) as err:
+            if isinstance(err, asyncio.CancelledError) and _task_was_cancelled():
+                raise
             last = err
             logging.warning(
                 f"  {label} disconnected while probing ({type(err).__name__}); "
@@ -265,12 +311,18 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                 logging.info(f"Primary account ({name}) connected successfully.")
 
         try:
-            await asyncio.gather(*(start_client(i, client) for i, client in enumerate(clients)))
+            try:
+                await asyncio.gather(*(start_client(i, client) for i, client in enumerate(clients)))
+            except asyncio.CancelledError:
+                if _task_was_cancelled():
+                    raise
+                raise ConnectionError("startup cancelled by a Telethon disconnect") from None
             # Set the actual connection retries for the rest of the execution
             for c in clients:
                 c._connection_retries = actual_retries
                 c._retry_delay = 30
                 c._auto_reconnect = True
+                _stop_update_loop(c)
             asyncio.create_task(update_proxies_from_channel(primary_client))
             break  # Success!
         except Exception as e:
@@ -425,11 +477,17 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                         break
                                         
                                 if available_idx == -1:
-                                    earliest = min([flood_until[i] for i in allowed_clients])
-                                    wait_time = earliest - now
-                                    for remaining in range(int(wait_time), 0, -1):
-                                        progress.update(task_id, description=f"[bold yellow]FloodWait: all accounts banned. Resuming in {remaining}s[/bold yellow]")
-                                        time.sleep(1)
+                                    # Sleep asynchronously. time.sleep() here
+                                    # blocks the event loop for the whole flood
+                                    # wait (observed: 3383s), starving
+                                    # Telethon's send/receive loops until the
+                                    # server drops the stale connection.
+                                    while True:
+                                        remaining = min(flood_until[i] for i in allowed_clients) - time.time()
+                                        if remaining <= 0:
+                                            break
+                                        progress.update(task_id, description=f"[bold yellow]FloodWait: all accounts banned. Resuming in {int(remaining)}s[/bold yellow]")
+                                        await asyncio.sleep(min(remaining, 60))
                                     continue
                                     
                                 active_client_idx = available_idx
@@ -462,7 +520,7 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                 
                                 forward.offset = last_id
                                 write_config(CONFIG, persist=False)
-                                time.sleep(CONFIG.past.delay)
+                                await asyncio.sleep(CONFIG.past.delay)
                                 batch.clear()
                                 break
                             except ChatForwardsRestrictedError:
@@ -489,9 +547,11 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                     f"Transient {type(err).__name__} on batch; retrying in "
                                     f"{TRANSIENT_BACKOFF}s ({transient_tries}/{MAX_TRANSIENT_RETRIES})"
                                 )
-                                time.sleep(TRANSIENT_BACKOFF)
+                                await asyncio.sleep(TRANSIENT_BACKOFF)
                                 continue
-                            except CONNECTION_ERRORS as err:
+                            except (CONNECTION_ERRORS + (asyncio.CancelledError,)) as err:
+                                if isinstance(err, asyncio.CancelledError) and _task_was_cancelled():
+                                    raise
                                 transient_tries += 1
                                 idx = active_client_idx
                                 if transient_tries > MAX_TRANSIENT_RETRIES:
@@ -512,7 +572,7 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                 # loop prefers a healthy one while we retry.
                                 flood_until[idx] = time.time() + (30 if recovered else 180)
                                 if recovered:
-                                    time.sleep(TRANSIENT_BACKOFF)
+                                    await asyncio.sleep(TRANSIENT_BACKOFF)
                                 else:
                                     logging.warning(
                                         f"Account {idx} could not reconnect; "
@@ -550,12 +610,15 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                         break
                                         
                                 if available_idx == -1:
-                                    # All ALLOWED clients are flooded. Sleep until the earliest one expires.
-                                    earliest = min([flood_until[i] for i in allowed_clients])
-                                    wait_time = earliest - now
-                                    for remaining in range(int(wait_time), 0, -1):
-                                        progress.update(task_id, description=f"[bold yellow]FloodWait: all accounts banned. Resuming in {remaining}s[/bold yellow]")
-                                        time.sleep(1)
+                                    # All ALLOWED clients are flooded. Sleep
+                                    # until the earliest one expires, without
+                                    # blocking the event loop (see above).
+                                    while True:
+                                        remaining = min(flood_until[i] for i in allowed_clients) - time.time()
+                                        if remaining <= 0:
+                                            break
+                                        progress.update(task_id, description=f"[bold yellow]FloodWait: all accounts banned. Resuming in {int(remaining)}s[/bold yellow]")
+                                        await asyncio.sleep(min(remaining, 60))
                                     continue
                                     
                                 active_client_idx = available_idx
@@ -600,7 +663,7 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                 
                                 forward.offset = last_id
                                 write_config(CONFIG, persist=False)
-                                time.sleep(CONFIG.past.delay)
+                                await asyncio.sleep(CONFIG.past.delay)
                                 break  # success
 
                             except ChatForwardsRestrictedError:
@@ -635,10 +698,12 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                     f"Transient {type(err).__name__} on {msg_link}; retrying in "
                                     f"{TRANSIENT_BACKOFF}s ({tries}/{MAX_TRANSIENT_RETRIES})"
                                 )
-                                time.sleep(TRANSIENT_BACKOFF)
+                                await asyncio.sleep(TRANSIENT_BACKOFF)
                                 continue
 
-                            except CONNECTION_ERRORS as err:
+                            except (CONNECTION_ERRORS + (asyncio.CancelledError,)) as err:
+                                if isinstance(err, asyncio.CancelledError) and _task_was_cancelled():
+                                    raise
                                 tries += 1
                                 idx = active_client_idx
                                 if tries > MAX_TRANSIENT_RETRIES:
@@ -657,7 +722,7 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                 recovered = await reconnect(clients[idx])
                                 flood_until[idx] = time.time() + (30 if recovered else 180)
                                 if recovered:
-                                    time.sleep(TRANSIENT_BACKOFF)
+                                    await asyncio.sleep(TRANSIENT_BACKOFF)
                                 else:
                                     logging.warning(
                                         f"Account {idx} could not reconnect; "
@@ -717,6 +782,17 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
 
                     finished_channels.append(f"{src} ({real_name} / {con_name})")
                     progress.update(task_id, description="[bold green]Finished[/bold green]", visible=False)
+                except asyncio.CancelledError as err:
+                    if _task_was_cancelled():
+                        raise
+                    # Spurious cancellation from a Telethon disconnect
+                    # (see _task_was_cancelled): fail only this channel -
+                    # other channels/accounts may still work.
+                    name = forward.con_name if forward.con_name else str(src)
+                    logging.error(f"Could not process connection {name} (source={src}): {type(err).__name__}: {err}")
+                    unavailable_channels.append(f"{src} ({name})")
+                    progress.update(task_id, description="[bold red]Failed[/bold red]", visible=False)
+                    continue
                 except Exception as err:
                     name = forward.con_name if forward.con_name else str(src)
                     if is_access_error(err):
