@@ -30,6 +30,7 @@ from rich.progress import Progress, TextColumn, SpinnerColumn, TimeElapsedColumn
 from tgcf import config
 from tgcf import storage as st
 from tgcf.config import CONFIG, get_SESSION, write_config
+from tgcf.dedupe_index import get_index, message_hashes
 from tgcf.plugins import apply_plugins
 from tgcf.utils import clean_session_files, send_message, is_batching_safe, get_proxy_config, update_proxies_from_channel
 
@@ -529,16 +530,35 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                 active_client_idx = available_idx
                                 active_client = clients[active_client_idx]
                                 
+                                index = get_index()
                                 for d in dest:
+                                    # Pre-forward duplicate check: skip media
+                                    # already known in this destination, and
+                                    # repeats within the batch itself. Skipped
+                                    # messages still count as processed, so the
+                                    # offset advances past them.
+                                    to_send = []
+                                    batch_hashes = set()
+                                    for m in batch:
+                                        hashes = message_hashes(m)
+                                        if index.seen(d, m) or batch_hashes.intersection(hashes):
+                                            index.skipped += 1
+                                            continue
+                                        to_send.append(m)
+                                        batch_hashes.update(hashes)
+                                    if not to_send:
+                                        continue
                                     fwded_msgs = await active_client.forward_messages(
-                                        d, 
-                                        [m.id for m in batch], 
-                                        src, 
+                                        d,
+                                        [m.id for m in to_send],
+                                        src,
                                         drop_author=not CONFIG.show_forwarded_from
                                     )
-                                    
-                                    # Update st.stored for all messages in batch
-                                    for i, m in enumerate(batch):
+                                    for m in to_send:
+                                        index.add(d, m)
+
+                                    # Update st.stored for sent messages
+                                    for i, m in enumerate(to_send):
                                         event = st.DummyEvent(m.chat_id, m.id)
                                         event_uid = st.EventUid(event)
                                         if event_uid not in st.stored:
@@ -686,10 +706,19 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                                         message.chat_id, message.reply_to_msg_id
                                     )
                                     r_event_uid = st.EventUid(r_event)
+                                index = get_index()
                                 for d in dest:
+                                    if index.seen(d, message):
+                                        index.skipped += 1
+                                        continue
                                     if message.is_reply and r_event_uid in st.stored:
                                         tm.reply_to = st.stored.get(r_event_uid).get(d)
                                     fwded_msg = await send_message(d, tm)
+                                    # Index both identities: a caption plugin
+                                    # may make the sent copy's fallback hash
+                                    # differ from the source message's.
+                                    index.add(d, message)
+                                    index.add(d, fwded_msg)
                                     st.stored[event_uid].update({d: fwded_msg.id})
                                     if d not in warned_dest_over_limit and _warn_if_over_message_limit(
                                         d, str(d), fwded_msg.id
@@ -853,6 +882,11 @@ async def _run_forward_job(SESSION, resilient: bool = False, clear_cache: bool =
                     progress.update(task_id, description="[bold red]Failed[/bold red]", visible=False)
                     continue
     
+        if get_index().enabled:
+            logging.info(
+                f"Dedupe index: skipped {get_index().skipped} duplicate(s) "
+                "already present in their destination"
+            )
         if finished_channels:
             logging.info("=== Past mode complete. Channels processed: ===")
             for ch in finished_channels:

@@ -11,6 +11,7 @@ from tgcf import config, const
 from tgcf import storage as st
 from tgcf.bot import get_events
 from tgcf.config import CONFIG, get_SESSION
+from tgcf.dedupe_index import get_index
 from tgcf.plugins import apply_plugins
 from tgcf.utils import clean_session_files, send_message, get_proxy_config, update_proxies_from_channel
 
@@ -48,12 +49,18 @@ async def new_message_handler(event: Union[Message, events.NewMessage]) -> None:
         r_event_uid = st.EventUid(r_event)
 
     st.stored[event_uid] = {}
+    index = get_index()
     for d in dest:
+        if index.seen(d, message):
+            index.skipped += 1
+            continue
         if event.is_reply and r_event_uid in st.stored:
             r_stored = st.stored.get(r_event_uid)
             if r_stored:
                 tm.reply_to = r_stored.get(d)
         fwded_msg = await send_message(d, tm)
+        index.add(d, message)
+        index.add(d, fwded_msg)
         st.stored[event_uid].update({d: fwded_msg})
     tm.clear()
 
