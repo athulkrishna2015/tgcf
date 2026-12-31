@@ -12,6 +12,11 @@ documents, kind + sizes/caption hash for photos) which also matches
 re-uploaded copies of the same file. Only hashes are stored, never file
 names or captions, so the index is safe to keep in a public repo.
 
+The check is GLOBAL across destinations: a file known in any one
+destination channel is not forwarded into any other (keep earliest copy
+overall). The dest_id in each line is provenance only, and lets the
+runner compute cross-channel overlap from a seeded index.
+
 The identity definition MUST stay in sync with dedupe_channels.py in
 the tgcf-runner repo, which seeds/rewrites the index from full
 destination scans. tgcf itself only appends hashes for messages it
@@ -72,26 +77,23 @@ def message_hashes(msg):
 
 
 class DedupeIndex:
-    """Per-destination set of known media hashes, append-only on disk."""
+    """Global set of known media hashes, append-only on disk."""
 
     def __init__(self, path):
         self.path = path
-        self.known = {}  # dest_id (int) -> set of hash strings
+        self.known = set()  # hashes known in ANY destination
         self.skipped = 0
+        dests = set()
         if path and os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 for line in f:
                     parts = line.split()
                     if len(parts) != 2:
                         continue  # tolerate a torn last line from a crash
-                    try:
-                        dest = int(parts[0])
-                    except ValueError:
-                        continue
-                    self.known.setdefault(dest, set()).add(parts[1])
-        total = sum(len(v) for v in self.known.values())
+                    dests.add(parts[0])
+                    self.known.add(parts[1])
         logging.info(
-            f"Dedupe index: {total} hashes for {len(self.known)} destinations"
+            f"Dedupe index: {len(self.known)} hashes across {len(dests)} destinations"
         )
 
     @property
@@ -99,14 +101,13 @@ class DedupeIndex:
         return bool(self.path)
 
     def seen(self, dest, msg):
-        """True if this media is already known in dest. Text never matches."""
+        """True if this media is known in ANY destination. Text never matches."""
         if not self.enabled:
             return False
         hashes = message_hashes(msg)
         if not hashes:
             return False
-        known = self.known.get(int(dest), ())
-        return any(h in known for h in hashes)
+        return any(h in self.known for h in hashes)
 
     def add(self, dest, msg):
         """Record media as present in dest (call after a successful send)."""
@@ -116,11 +117,10 @@ class DedupeIndex:
         if not hashes:
             return
         dest = int(dest)
-        known = self.known.setdefault(dest, set())
-        new = [h for h in hashes if h not in known]
+        new = [h for h in hashes if h not in self.known]
         if not new:
             return
-        known.update(new)
+        self.known.update(new)
         with open(self.path, "a", encoding="utf-8") as f:
             for h in new:
                 f.write(f"{dest} {h}\n")
