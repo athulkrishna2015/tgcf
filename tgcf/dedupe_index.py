@@ -25,6 +25,7 @@ offset commits). The check is a local lookup: no Telegram API calls,
 so it cannot trigger flood waits.
 """
 
+import glob
 import hashlib
 import logging
 import os
@@ -87,20 +88,33 @@ class DedupeIndex:
     """Global set of known media hashes, append-only on disk."""
 
     def __init__(self, path):
+        # path is the legacy single-file index (dedupe-index.log, lines
+        # "<dest> <hash>"). The index is split per destination into
+        # dedupe-index-<dest>.log siblings (hash-only lines) because the
+        # single file outgrew GitHub's 100 MB file limit. Load both.
         self.path = path
         self.known = set()  # hashes known in ANY destination
         self.skipped = 0
-        dests = set()
-        if path and os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
+        files = []
+        if path:
+            files.append(path)
+            files += sorted(glob.glob(os.path.join(
+                os.path.dirname(path) or ".", "dedupe-index-*.log")))
+        loaded = 0
+        for fn in files:
+            if not os.path.exists(fn):
+                continue
+            loaded += 1
+            with open(fn, encoding="utf-8") as f:
                 for line in f:
                     parts = line.split()
-                    if len(parts) != 2:
-                        continue  # tolerate a torn last line from a crash
-                    dests.add(parts[0])
-                    self.known.add(parts[1])
+                    if len(parts) == 1:
+                        self.known.add(parts[0])
+                    elif len(parts) == 2:
+                        self.known.add(parts[1])
+                    # else: tolerate a torn last line from a crash
         logging.info(
-            f"Dedupe index: {len(self.known)} hashes across {len(dests)} destinations"
+            f"Dedupe index: {len(self.known)} hashes from {loaded} file(s)"
         )
 
     @property
@@ -128,9 +142,11 @@ class DedupeIndex:
         if not new:
             return
         self.known.update(new)
-        with open(self.path, "a", encoding="utf-8") as f:
+        target = os.path.join(
+            os.path.dirname(self.path) or ".", f"dedupe-index-{dest}.log")
+        with open(target, "a", encoding="utf-8") as f:
             for h in new:
-                f.write(f"{dest} {h}\n")
+                f.write(f"{h}\n")
             f.flush()
             os.fsync(f.fileno())
 
