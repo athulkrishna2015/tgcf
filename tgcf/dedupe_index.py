@@ -61,14 +61,21 @@ def media_key(msg):
 
 
 def key_hashes(key):
-    """Primary + fallback identity hashes for a media_key tuple."""
+    """Identity hashes for a media_key tuple: primary (media id),
+    fallback (file properties, caption ignored -- match the file, not
+    the caption), and the legacy caption-inclusive fallback so index
+    lines seeded before the caption was dropped still match."""
     if key is None:
         return ()
     primary = key[:2]
-    fallback = (key[0],) + key[2:]
+    legacy = (key[0],) + key[2:]
+    if key[0] == "other":
+        parts = (primary, legacy)
+    else:
+        fallback = (key[0],) + key[2:-1]  # drop caption hash (last field)
+        parts = (primary, fallback, legacy)
     return tuple(
-        hashlib.sha256(repr(part).encode()).hexdigest()[:16]
-        for part in (primary, fallback)
+        hashlib.sha256(repr(part).encode()).hexdigest()[:16] for part in parts
     )
 
 
